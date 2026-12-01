@@ -528,7 +528,7 @@ app:
   ai-cloud:
     base-url: https://openrouter.ai/api/v1
     api-key: ${AI_CLOUD_API_KEY}
-    model: "google/gemini-2.5-flash"
+    model: "google/gemini-3-flash-preview"
     timeout-seconds: 10
     max-tokens: 300
 

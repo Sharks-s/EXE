@@ -13,6 +13,7 @@ import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.util.StringUtils;
 import org.springframework.web.client.RestClient;
 
 import java.util.List;
@@ -21,6 +22,7 @@ import java.util.List;
 public class AiCloudService {
 
     private static final String PROVIDER = "OPENROUTER";
+    private static final String DEFAULT_BACKUP_MODEL = "openrouter/free";
     private static final ThreadLocal<Long> LAST_LOG_ID = new ThreadLocal<>();
 
     private final RestClient restClient;
@@ -33,7 +35,6 @@ public class AiCloudService {
 
         this.restClient = RestClient.builder()
                 .baseUrl(aiCloudProperties.getBaseUrl())
-                .defaultHeader("Authorization", "Bearer " + aiCloudProperties.getApiKey())
                 .defaultHeader("HTTP-Referer", "http://localhost:8080")
                 .build();
     }
@@ -50,10 +51,60 @@ public class AiCloudService {
     }
 
     public AiCallResult requestAiSpeechWithLog(String feature, String promptName, String systemPrompt, String userPrompt) {
+        String primaryApiKey = aiCloudProperties.getApiKey();
+        AiCallResult primaryResult = null;
+        if (StringUtils.hasText(primaryApiKey)) {
+            primaryResult = executeWithLogging(
+                    primaryApiKey,
+                    aiCloudProperties.getModel(),
+                    feature,
+                    promptName,
+                    systemPrompt,
+                    userPrompt
+            );
+            if (primaryResult.content() != null) {
+                return primaryResult;
+            }
+        }
+
+        String backupApiKey = aiCloudProperties.getBackupApiKey();
+        if (StringUtils.hasText(backupApiKey)) {
+            String backupModel = StringUtils.hasText(aiCloudProperties.getBackupModel())
+                    ? aiCloudProperties.getBackupModel()
+                    : DEFAULT_BACKUP_MODEL;
+            System.err.println("[AiCloudService] Primary key failed or missing, switching to backup key with model: " + backupModel);
+            return executeWithLogging(
+                    backupApiKey,
+                    backupModel,
+                    feature,
+                    promptName,
+                    systemPrompt,
+                    userPrompt
+            );
+        }
+
+        return primaryResult != null ? primaryResult : executeWithLogging(
+                primaryApiKey,
+                aiCloudProperties.getModel(),
+                feature,
+                promptName,
+                systemPrompt,
+                userPrompt
+        );
+    }
+
+    private AiCallResult executeWithLogging(
+            String apiKey,
+            String model,
+            String feature,
+            String promptName,
+            String systemPrompt,
+            String userPrompt
+    ) {
         long startedAt = System.currentTimeMillis();
         AiLog log = AiLog.builder()
                 .provider(PROVIDER)
-                .model(aiCloudProperties.getModel())
+                .model(model)
                 .feature(feature)
                 .promptName(promptName)
                 .status(AiCallStatus.FAILED)
@@ -61,7 +112,7 @@ public class AiCloudService {
 
         try {
             AiChatRequest requestBody = new AiChatRequest(
-                    aiCloudProperties.getModel(),
+                    model,
                     List.of(
                             new AiMessage("system", systemPrompt),
                             new AiMessage("user", userPrompt)
@@ -72,13 +123,13 @@ public class AiCloudService {
 
             AiChatResponse response = restClient.post()
                     .uri("/chat/completions")
+                    .header("Authorization", "Bearer " + apiKey)
                     .contentType(MediaType.APPLICATION_JSON)
                     .body(requestBody)
                     .retrieve()
                     .body(AiChatResponse.class);
 
             log.setLatencyMs(System.currentTimeMillis() - startedAt);
-            log.setStatus(AiCallStatus.SUCCESS);
             if (response != null && response.usage() != null) {
                 log.setInputTokens(response.usage().promptTokens());
                 log.setOutputTokens(response.usage().completionTokens());
@@ -86,10 +137,19 @@ public class AiCloudService {
             }
 
             String content = null;
-            if (response != null && response.choices() != null && !response.choices().isEmpty()) {
+            if (response != null
+                    && response.choices() != null
+                    && !response.choices().isEmpty()
+                    && response.choices().get(0).message() != null
+                    && response.choices().get(0).message().content() != null) {
                 content = response.choices().get(0).message().content().trim();
             }
 
+            if (!StringUtils.hasText(content)) {
+                throw new IllegalStateException("Empty AI response content from model " + model);
+            }
+
+            log.setStatus(AiCallStatus.SUCCESS);
             AiLog savedLog = aiLogRepository.save(log);
             return new AiCallResult(savedLog.getId(), content);
         } catch (Exception e) {
@@ -97,7 +157,7 @@ public class AiCloudService {
             log.setStatus(AiCallStatus.FAILED);
             log.setErrorMessage(truncate(e.getMessage(), 4000));
             AiLog savedLog = aiLogRepository.save(log);
-            System.err.println("[AiCloudService] Loi goi AI Cloud: " + e.getMessage());
+            System.err.println("[AiCloudService] Loi goi AI Cloud (" + model + "): " + e.getMessage());
             return new AiCallResult(savedLog.getId(), null);
         }
     }

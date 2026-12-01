@@ -10,7 +10,9 @@ import org.springframework.context.annotation.Configuration;
 public class AiCloudProperties {
     private String baseUrl;
     private String apiKey;
+    private String backupApiKey;
     private String model;
+    private String backupModel;
     private int timeoutSeconds;
     private Integer maxTokens;
 }
